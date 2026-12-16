@@ -1,0 +1,110 @@
+# Changes to nyosegawa/irodori-cpu (Apache-2.0) by afjk with OpenAI Codex.
+# ordered PCM callbacks. See licenses/NOTICE.txt.
+--- a/codec.h
++++ b/codec.h
+@@ -20,7 +20,8 @@
+     using Stage = std::function<void(const std::string & name, const float * x, int64_t t, int64_t c)>;
+ 
+     /** The samples of latent[frames, 32], decoded at once: frames * hop of them. One call at a time, as it keeps buffers. */
+-    std::vector<float> decode(const std::vector<float> & latent, const Stage & stage = nullptr) const;
++    std::vector<float> decode(const std::vector<float> & latent, const Stage & stage = nullptr,
++                              const std::function<bool(const float *, int64_t)> & emit = {}) const;
+ 
+     /** The latent frames on either side of a frame that its samples depend on. */
+     int reach() const { return reach_; }
+--- a/codec.cpp
++++ b/codec.cpp
+@@ -93,7 +93,8 @@
+     return {m_.tensor(name + ".alpha").f32(), m_.tensor(name + ".inv_alpha").f32()};
+ }
+ 
+-std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage & stage) const {
++std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage & stage,
++                                 const std::function<bool(const float *, int64_t)> & emit) const {
+     if (latent.size() % latent_dim_ != 0) throw std::runtime_error("the latent is not whole frames");
+     int64_t t = (int64_t) latent.size() / latent_dim_;
+     if (t == 0) return {};
+@@ -161,6 +162,7 @@
+         std::vector<float> samples((size_t) t);
+         snake_run(snake("codec.dec.out_snake"), out, x, x, samples.data());
+         k_.tanh(samples.data(), t);
++        if (emit) emit(samples.data(), t);
+         return samples;
+     }
+ 
+@@ -217,7 +219,7 @@
+ 
+     std::vector<float> samples((size_t) suffix_t);
+     const float * base_x = x;
+-    parallel_for(n_chunks, [&](int64_t ch) {
++    auto decode_chunk = [&](int64_t ch) {
+         thread_local std::unique_ptr<float[]> t_buf[2];
+         thread_local int64_t t_cap = 0;
+         if (max_chunk_elems > t_cap) {
+@@ -267,7 +269,22 @@
+         float * dst_samples = samples.data() + want_lo;
+         std::memcpy(dst_samples, out_buf + (want_lo - cur_lo), (size_t) out_n * sizeof(float));
+         k_.tanh(dst_samples, out_n);
+-    });
++    };
++    // Publish only finished core intervals, excluding the original convolution halos.
++    // Keep chunk partitioning unchanged. The callback always runs on the caller's
++    // thread, outside parallel_for, never in a NEON worker or across a JNI thread.
++    if (!emit) {
++        parallel_for(n_chunks, decode_chunk);
++    } else {
++        const int64_t scale = suffix_t / t;
++        for (int64_t lo = 0; lo < n_chunks; lo += workers) {
++            const int64_t hi = std::min(lo + workers, n_chunks);
++            parallel_for(hi - lo, [&](int64_t j){ decode_chunk(lo + j); });
++            const int64_t begin = (lo * t / n_chunks) * scale;
++            const int64_t end = (hi * t / n_chunks) * scale;
++            if (!emit(samples.data() + begin, end - begin)) break;
++        }
++    }
+     return samples;
+ }
+ 
+--- a/synthesizer.h
++++ b/synthesizer.h
+@@ -71,7 +71,8 @@
+     };
+ 
+     /** The speech of `r` in `voice`; a request the runtime would refuse throws RequestError naming the option. */
+-    Result synthesize(const Request & r, const Voice & voice);
++    using Stream = std::function<bool(const float * data, int64_t n, int64_t total)>;
++    Result synthesize(const Request & r, const Voice & voice, const Stream & stream = {});
+ 
+     int sample_rate() const { return codec_.sample_rate(); }
+     bool meanflow() const { return dit_.meanflow(); }
+--- a/synthesizer.cpp
++++ b/synthesizer.cpp
+@@ -79,7 +79,7 @@
+     return voice_from_latent(std::vector<float>(t.f32(), t.f32() + t.elements()));
+ }
+ 
+-Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voice) {
++Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voice, const Stream & stream) {
+     // The request's settings, checked as speech.cpp's Synthesizer::check() checks them, before any work.
+     const bool reference = voice.tokens > 0;
+     if (r.guidance && meanflow()) throw std::logic_error("a MeanFlow model takes no guidance");
+@@ -174,8 +174,17 @@
+     // The samples before the cut depend on no frame beyond the codec's reach past it, so the rest is not decoded.
+     const int decoded = std::min(length.frames, (int) ((samples + codec_.hop() - 1) / codec_.hop()) + codec_.reach());
+     x.resize((size_t) decoded * latent_dim_);
+-    out.samples = codec_.decode(x);
+-    out.samples.resize((size_t) samples);
++    if (stream) {
++        int64_t sent = 0;
++        codec_.decode(x, nullptr, [&](const float * data, int64_t n) {
++            n = std::min(n, samples - sent);
++            sent += n;
++            return n > 0 && stream(data, n, samples) && sent < samples;
++        });
++    } else {
++        out.samples = codec_.decode(x);
++        out.samples.resize((size_t) samples);
++    }
+     out.codec_seconds = seconds_since(t0);
+     scope.reset();
+     return out;

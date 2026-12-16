@@ -1,0 +1,64 @@
+PICO Local Voice Agent / 星空ガイド
+Android integration by afjk. AI implementation assistance by OpenAI Codex
+(Java, JNI, export and conversion tools, local patches, tests and documentation).
+
+This source tree contains no model files, voice presets, audio or compiled artifacts.
+No project-wide license is granted here for original integration code.
+Each third-party work retains its own terms. Keep these notices and all applicable
+license texts with copies. Review upstream model cards before downloading or using
+weights. Do not imitate or impersonate anyone without their explicit consent.
+Do not generate deceptive speech or disinformation. Even unconditioned speech
+may resemble a person by chance. Users are responsible for lawful use.
+
+ASR
+Third Intelligence, Inc. / Haas-ja-v1.0 and StudioYebisu-ship-it's unofficial
+Haas-ja-v1.0-Ternary weights and inference code, Apache-2.0 (Haas-Apache-2.0.txt).
+https://huggingface.co/third-intelligence/Haas-ja-v1.0
+https://huggingface.co/StudioYebisu-ship-it/Haas-ja-v1.0-Ternary
+Local adaptation: unpack weights, implement the spectral frontend with real
+convolutions, export three ONNX graphs, quantize encoder matrices, decode TDT in C++.
+Microsoft ONNX Runtime 1.23.2, MIT (ONNXRuntime-MIT.txt).
+https://github.com/microsoft/onnxruntime/tree/v1.23.2
+The build includes the upstream ThirdPartyNotices.txt as ORT-ThirdPartyNotices.txt.
+
+Language model
+Qwen / Alibaba Cloud, Qwen3-1.7B and Unsloth Q4_K_M GGUF, Apache-2.0
+(Qwen-Apache-2.0.txt). Weights unchanged.
+https://huggingface.co/Qwen/Qwen3-1.7B
+https://huggingface.co/unsloth/Qwen3-1.7B-GGUF
+llama.cpp / ggml, MIT (llama.cpp-MIT.txt). Upstream JSON library notice
+in jsonhpp-MIT.txt. Only the native project in llama-cpp-python 0.3.38 is built.
+https://github.com/ggml-org/llama.cpp
+https://pypi.org/project/llama-cpp-python/0.3.38/
+
+Speech synthesis
+Aratako, Irodori-TTS v5 Small, v5 Small MF and Semantic-DACVAE, MIT.
+https://huggingface.co/Aratako/Irodori-TTS-v5-Small
+https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF
+https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim
+DeNA / dena-ai, PDD 2-step and 4-step distillations and distilled w768 decoder.
+The Aratako MIT text is retained in DeNA-PDD-MIT.txt and DeNA-Decoder.txt.
+DeNA-Decoder.txt includes the Apache-2.0 terms for facebook/dacvae-watermarked.
+The text encoder derives from SB Intuitions ModernBERT (ModernBERT-MIT.txt).
+https://huggingface.co/dena-ai/Irodori-TTS-v5-Small-PDD-2step
+https://huggingface.co/dena-ai/Irodori-TTS-v5-Small-PDD-4step
+https://huggingface.co/dena-ai/Semantic-DACVAE-Japanese-32dim-Distilled-Decoder
+https://huggingface.co/facebook/dacvae-watermarked
+https://huggingface.co/sbintuitions/modernbert-ja-310m
+withgumi, PDD2 GGUF (withgumi-MIT.txt), based on sakasegawa's v5 Small MF GGUF.
+Local conversion replaces the DiT with DeNA's dedicated PDD4 checkpoint and
+retains the PDD2 file's frontends and codec. No voice reference is required.
+https://huggingface.co/withgumi/Irodori-TTS-v5-PDD2-GGUF
+https://huggingface.co/sakasegawa/Irodori-TTS-v5-Small-MF-GGUF
+
+Native implementation
+nyosegawa / Sakasegawa, irodori-cpu and afjk, irodori-android (ARM64 patch),
+Apache-2.0 (irodori-Apache-2.0.txt). speech.cpp format reference, MIT
+(speech.cpp-MIT.txt). The build applies local changes to codec.cpp/.h and
+synthesizer.cpp/.h for ordered PCM callbacks and to dit.cpp/.h, sampler.cpp
+and synthesizer.cpp for DeNA's PDD schedule, step heads and validation.
+https://github.com/nyosegawa/irodori-cpu
+https://github.com/afjk/irodori-android
+https://github.com/nyosegawa/speech.cpp
+
+The build also includes NDK-NOTICE.txt from the Android NDK for the linked runtime.

@@ -1,0 +1,122 @@
+# Changes to nyosegawa/irodori-cpu (Apache-2.0) by afjk with OpenAI Codex.
+# PDD schedule, output heads and validation. See licenses/NOTICE.txt.
+--- a/dit.h
++++ b/dit.h
+@@ -50,6 +50,7 @@
+ public:
+     Dit(const Gguf & model, const Kernels & kernels);
+ 
++    bool pdd() const { return pdd_; }
+     bool meanflow() const { return meanflow_; }
+ 
+     /** A sentence's keys and values of each condition in every block, which no step changes. */
+@@ -88,7 +89,7 @@
+ 
+     const Gguf & m_;
+     const Kernels & k_;
+-    bool meanflow_;
++    bool meanflow_, pdd_;
+     int64_t dim_, heads_, layers_, timestep_dim_, latent_dim_;
+     float eps_, theta_;
+     Linears linears_;
+--- a/dit.cpp
++++ b/dit.cpp
+@@ -38,13 +38,23 @@
+ 
+ Dit::Dit(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernels), linears_(model, kernels, kernels.precision) {
+     const std::string flow = m_.str("irodori-tts.flow");
+-    if (flow != "meanflow" && flow != "rf_velocity") throw std::runtime_error("irodori-tts.flow is " + flow + "; only meanflow and rf_velocity are supported");
++    pdd_ = flow == "pdd";
++    if (!pdd_ && flow != "meanflow" && flow != "rf_velocity") throw std::runtime_error("irodori-tts.flow is " + flow + "; only pdd, meanflow and rf_velocity are supported");
+     meanflow_ = flow == "meanflow";
+     dim_ = (int64_t) m_.u64("irodori-tts.dit.dim");
+     heads_ = (int64_t) m_.u64("irodori-tts.dit.num_heads");
+     layers_ = (int64_t) m_.u64("irodori-tts.dit.num_layers");
+     timestep_dim_ = (int64_t) m_.u64("irodori-tts.dit.timestep_dim");
+     latent_dim_ = (int64_t) m_.u64("irodori-tts.latent_dim");
++    if (pdd_) {
++        const int64_t heads = (int64_t)m_.u64("irodori-tts.sampler.default_steps");
++        const auto & weight = m_.tensor("dit.out_proj.weight");
++        const auto & bias = m_.tensor("dit.out_proj.bias");
++        if ((heads != 2 && heads != 4) || latent_dim_ != 32 ||
++            weight.ne != std::vector<int64_t>{dim_, heads * latent_dim_} ||
++            bias.ne != std::vector<int64_t>{heads * latent_dim_})
++            throw std::runtime_error("PDD output heads do not match the checkpoint");
++    }
+     eps_ = (float) m_.f64("irodori-tts.norm_eps");
+     theta_ = (float) m_.f64("irodori-tts.rope_theta");
+     if (dim_ % heads_ != 0 || heads_ % 2 != 0) throw std::runtime_error("the DiT's heads do not divide its width in two");
+--- a/sampler.cpp
++++ b/sampler.cpp
+@@ -43,7 +43,7 @@
+ 
+ Sampler::Sampler(Dit & dit, const Gguf & m) : dit_(dit) {
+     default_steps_ = (int) m.u64("irodori-tts.sampler.default_steps");
+-    if (dit.meanflow()) return;
++    if (dit.meanflow() || dit.pdd()) return;
+     const std::string p = "irodori-tts.sampler.";
+     auto f32 = [&](const std::string & key) { return (float) m.f64(key); };
+     guidance_.text = f32(p + "cfg_text");
+@@ -166,6 +166,15 @@
+ }
+ 
+ std::vector<float> Sampler::schedule(int steps, float sway) const {
++    if (dit_.pdd()) {
++        // DeNA's trained grid is cos(i*pi/(2*steps)) in double, rounded to float.
++        if (steps != default_steps_ || sway != 0) throw std::invalid_argument("PDD has a fixed training schedule");
++        std::vector<float> grid(steps + 1);
++        grid.front() = 1.0f;
++        for (int i=1; i<steps; ++i) grid[i] = float(std::cos(i * 1.57079632679489661923 / steps));
++        grid.back() = 0.0f;
++        return grid;
++    }
+     if (dit_.meanflow()) return linspace(1.0f, 0.0f, (int64_t) steps + 1);
+     // Sway Sampling (F5-TTS) as the runtime bends the linear schedule, in float32; RF then starts just short of pure noise.
+     std::vector<float> t = linspace(0.0f, 1.0f, (int64_t) steps + 1);
+@@ -192,7 +201,7 @@
+ std::vector<Branch> Sampler::branches(int step, float t, const Guidance & g, bool tags, std::vector<float> * scales) const {
+     std::vector<Branch> out(1);
+     if (scales) scales->clear();
+-    if (dit_.meanflow()) return out;
++    if (dit_.meanflow() || dit_.pdd()) return out;
+     enum class Condition { Text, Speaker, Caption, Style, Tag };
+     struct Guide {
+         Condition condition;
+@@ -255,6 +264,15 @@
+     std::vector<float> scales;
+     const std::vector<Branch> b = branches(step, t, g, tags, &scales);
+     std::vector<float> v = dit_.velocity(x, frames, t, t - t_next, p, b, speaker_scale(g, times, step));
++    if (dit_.pdd()) {
++        // Each frame stores consecutive velocity heads. Guidance is already distilled.
++        if (frames <= 0 || x.size() != size_t(frames)*32 || v.size() != x.size()*default_steps_ ||
++            step < 0 || step >= default_steps_) throw std::runtime_error("bad PDD velocity");
++        std::vector<float> selected(x.size());
++        for (int64_t i=0; i<frames; ++i)
++            std::copy_n(v.data() + (i*default_steps_ + step)*32, 32, selected.data()+i*32);
++        v.swap(selected);
++    }
+     if (out) *out = v;
+     const size_t n = x.size();
+     if (b.size() > 1) {
+--- a/synthesizer.cpp
++++ b/synthesizer.cpp
+@@ -82,6 +82,8 @@
+ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voice, const Stream & stream) {
+     // The request's settings, checked as speech.cpp's Synthesizer::check() checks them, before any work.
+     const bool reference = voice.tokens > 0;
++    if (dit_.pdd() && (r.guidance || (r.steps && r.steps != sampler_.default_steps())))
++        throw std::invalid_argument("PDD steps must match the checkpoint and guidance must be disabled");
+     if (r.guidance && meanflow()) throw std::logic_error("a MeanFlow model takes no guidance");
+     const std::string caption = has_caption() ? caption_text(r.caption, caption_prefix_) : "";
+     if (caption.empty() && !caption_text(r.caption, "").empty()) {
+@@ -105,8 +107,8 @@
+     duration_.check(r.length);
+     const std::string normalized = normalize_text(r.text);
+     if (normalized.empty()) throw RequestError("invalid_argument", "the text is empty after normalization; give a text to speak", "text");
+-    const std::optional<std::string> untagged = !meanflow() && tags_ ? strip_tags(normalized) : std::nullopt;
+-    const Guidance guidance = meanflow() ? Guidance{} : sampler_.check(r.guidance ? *r.guidance : sampler_.guidance(), steps,
++    const std::optional<std::string> untagged = !meanflow() && !dit_.pdd() && tags_ ? strip_tags(normalized) : std::nullopt;
++    const Guidance guidance = (meanflow() || dit_.pdd()) ? Guidance{} : sampler_.check(r.guidance ? *r.guidance : sampler_.guidance(), steps,
+                                                                        {reference, !caption.empty(), !style.empty(), untagged.has_value()});
+ 
+     Result out;

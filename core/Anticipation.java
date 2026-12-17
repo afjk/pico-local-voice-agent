@@ -6,7 +6,8 @@ import java.util.concurrent.*;
 final class Anticipation {
     interface Prepare { Draft apply(short[] audio, Ticket ticket); }
     static final class Draft {
-        String input, user;
+        String input;
+        Conversation context;
         long start, recognized, promptStart, prefetched;
     }
     static final class Ticket {

@@ -41,7 +41,7 @@ public class PolicyTest {
         List<String> got=new ArrayList<>();
         Phrase p=new Phrase();
         for(char c:text.toCharArray()){String t=p.take(c);if(t!=null)got.add(t);}
-        String tail=p.flush();
+        String tail=p.finish(true);
         if(tail!=null)got.add(tail);
         check(got.equals(Arrays.asList(expected)),"phrases "+got);
     }
@@ -81,6 +81,18 @@ public class PolicyTest {
         phrases("距離は12,000キロです。","距離は12,000キロです。");
         phrases("こんにちは。何を知りたいですか？","こんにちは。","何を知りたいですか？");
         phrases("青です","青です");
+        phrases("二人の大事な思い出だね。どんな夜だった？聞かせて。",
+                "二人の大事な思い出だね。","どんな夜だった？");
+        phrases("うれしいね。夕暮れの空に、青が残ってる。","うれしいね。","夕暮れの空に、青が残ってる。");
+        phrases("冬の澄み切った夜空を見上げていると、遠くの星まで、見えそうだね。次は？",
+                "冬の澄み切った夜空を見上げていると、","遠くの星まで、","見えそうだね。");
+        Phrase truncated=new Phrase();
+        StringBuilder heard=new StringBuilder();
+        for(char c:"静かだね。もう少しだけ、このまま".toCharArray()){
+            String part=truncated.take(c);
+            if(part!=null)heard.append(part);
+        }
+        check(truncated.finish(false)==null && heard.toString().equals("静かだね。"),"partial follow-up");
         System.out.println("Pause/resume, forced endpoint and phrase checks OK");
     }
 }

@@ -43,7 +43,7 @@ fi
 for steps in 2 4; do
     part="$out/pdd$steps"
     mkdir -p "$part/apk/lib" "$part/classes"
-    for name in Demo.java TimingView.java AndroidManifest.xml; do
+    for name in Demo.java TimingView.java ModelFiles.java AndroidManifest.xml; do
         sed -e "s/jp[.]localvoice[.]demo/jp.localvoice.demo.pdd$steps/g" \
             -e "s/• PDD/• PDD$steps/" "demo/$name" > "$part/$name"
     done

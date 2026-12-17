@@ -1,6 +1,8 @@
 package jp.localvoice.demo;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.os.*;
 import android.view.*;
@@ -11,10 +13,17 @@ import jp.localvoice.core.VoiceAgent;
 
 public final class Demo extends Activity implements VoiceAgent.Listener {
     private VoiceAgent agent;
-    private TextView state,lines,level;
+    private TextView state,lines,level,modelLabel;
     private TimingView timing;
     private int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
-    private Button chat,bench,stop;
+    private Button chat,bench,stop,choose;
+    private static final String ROLE="あなたは隣で一緒に星を眺める案内人。日が沈んで最初の星が見える頃の、深い青が好き。友だちに話すような、穏やかな口調で。";
+    private File modelDir;
+    private SharedPreferences prefs;
+    private boolean loading,destroyed;
+    private String loadingFile,previousFile;
+    private int loaded,expected,previousId,legacyId;
+    private String loadNotice;
     private boolean testing;
     private boolean ready,resumed;
     private TextView line(LinearLayout layout,int size,int color){
@@ -46,6 +55,15 @@ public final class Demo extends Activity implements VoiceAgent.Listener {
         level.setMinWidth(dp(152));
         level.setText("端末内処理・合成音声");
 
+        LinearLayout models=new LinearLayout(this);
+        models.setGravity(Gravity.CENTER_VERTICAL);
+        root.addView(models,new LinearLayout.LayoutParams(-1,-2));
+        modelLabel=line(models,15,0xffdfedff);
+        modelLabel.setGravity(Gravity.CENTER_VERTICAL|Gravity.START);
+        modelLabel.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1f));
+        modelLabel.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        choose=action(models,"モデル切替",v->selectModel());
+
         ScrollView scroll=new ScrollView(this);
         scroll.setFillViewport(true);
         root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1f));
@@ -65,13 +83,85 @@ public final class Demo extends Activity implements VoiceAgent.Listener {
         chat=action(controls,"会話開始",v->talk());
         bench=action(controls,"音声テスト",v->sample());
         stop=action(controls,"停止",v->halt());
-        controls(false);
         setContentView(root);
-        agent=new VoiceAgent(this,"あなたは星空の案内人。好きな色は青。月面には呼吸できる空気がありません。知らない地名には「わかりません」と答えて。");
-        agent.initialize(getExternalFilesDir(null));
+        modelDir=getExternalFilesDir(null);
+        prefs=getSharedPreferences("local-model",MODE_PRIVATE);
+        legacyId=prefs.getInt("legacy-id",0);
+        String last=ModelFiles.startup(modelDir,prefs.getString("active-file",ModelFiles.LEGACY));
+        if(!ModelFiles.LEGACY.equals(last)&&ModelFiles.exists(modelDir,ModelFiles.LEGACY))
+            previousFile=ModelFiles.LEGACY;
+        int id=ModelFiles.LEGACY.equals(last)?0:
+            ModelFiles.named(ModelFiles.SMALL).equals(last)?ModelFiles.SMALL:ModelFiles.LARGE;
+        load(last,id);
     }
     private void controls(boolean busy){
         chat.setEnabled(ready&&!busy);bench.setEnabled(ready&&!busy);stop.setEnabled(busy);
+        choose.setEnabled(!loading&&!busy);
+    }
+    private void selectModel(){
+        if(loading)return;
+        int[] ids={ModelFiles.SMALL,ModelFiles.LARGE};
+        String[] options=new String[ids.length];
+        for(int i=0;i<ids.length;i++){
+            int id=ids[i];
+            options[i]=ModelFiles.label(id)+(ready&&loaded==id?"（使用中）":
+                ModelFiles.resolve(modelDir,id,legacyId)==null?"（未配置）":"");
+        }
+        new AlertDialog.Builder(this).setTitle("会話モデルを選択").setItems(options,(dlg,index)->{
+            int id=ids[index];
+            if(ready&&id==loaded)return;
+            String file=ModelFiles.resolve(modelDir,id,legacyId);
+            if(file==null){
+                new AlertDialog.Builder(this).setTitle("モデルファイルがありません")
+                    .setMessage(ModelFiles.named(id)+" をこのアプリのモデルフォルダに配置してください。")
+                    .setPositiveButton("閉じる",null).show();
+                return;
+            }
+            previousFile=ready?loadingFile:null;
+            previousId=ready?loaded:0;
+            loadNotice=null;
+            load(file,id);
+        }).setNegativeButton("閉じる",null).show();
+    }
+    private void load(String file,int id){
+        loading=true;ready=false;loaded=0;testing=false;
+        loadingFile=file;expected=id;
+        modelLabel.setText("使用モデル：読み込み中"+(id==0?"":"（"+ModelFiles.label(id)+"）"));
+        state.setText("モデルを読み込み中");
+        lines.setText("読み込みが終わるまでお待ちください。");
+        timing.reset();
+        controls(false);
+        VoiceAgent old=agent;
+        agent=null;
+        Runnable start=()->{
+            if(destroyed)return;
+            if(modelDir==null){onError("モデルフォルダを開けません。");return;}
+            agent=new VoiceAgent(this,ROLE);
+            agent.initialize(modelDir,file);
+        };
+        // Only one native engine may hold models in memory at a time.
+        if(old==null)start.run();else old.close(start);
+    }
+    private void loadFailed(String msg){
+        if(previousFile!=null&&!previousFile.equals(loadingFile)){
+            String file=previousFile;
+            int id=previousId;
+            previousFile=null;previousId=0;
+            loadNotice="切り替えに失敗したため、前のモデルに戻しました。";
+            load(file,id);
+            return;
+        }
+        VoiceAgent failed=agent;
+        agent=null;
+        if(failed!=null){
+            // Keep switching disabled until the failed engine has released its memory.
+            failed.close(()->{if(!destroyed){loading=false;controls(false);}});
+        }else loading=false;
+        ready=false;loaded=0;loadNotice=null;
+        modelLabel.setText("使用モデル：なし");
+        state.setText("モデルを読み込めません");
+        lines.setText(msg);
+        controls(false);
     }
     private void talk(){
         if(checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED){
@@ -105,23 +195,40 @@ public final class Demo extends Activity implements VoiceAgent.Listener {
         }catch(IOException e){onError("test.pcm を読み込めません");}
     }
     private void halt(){
-        testing=false;agent.stop();controls(false);
+        testing=false;if(agent!=null)agent.stop();controls(false);
         level.setText("端末内処理・合成音声");
         if(ready)state.setText("停止中");
     }
     @Override protected void onResume(){super.onResume();resumed=true;}
     @Override protected void onPause(){resumed=false;halt();super.onPause();}
-    @Override protected void onDestroy(){agent.close();super.onDestroy();}
+    @Override protected void onDestroy(){
+        destroyed=true;if(agent!=null)agent.close();super.onDestroy();
+    }
     @Override public void onReady(long ms){
-        ready=true;
+        loaded=agent.loadedModel();
+        if(ModelFiles.LEGACY.equals(loadingFile)){
+            legacyId=loaded;
+            prefs.edit().putInt("legacy-id",legacyId).apply();
+        }
+        if(expected!=0&&loaded!=expected){
+            loadFailed("選んだモデルとファイルの中身が一致しません。");
+            return;
+        }
+        prefs.edit().putString("active-file",loadingFile).apply();
+        previousFile=null;previousId=0;
+        loading=false;ready=true;
         controls(false);
+        modelLabel.setText("使用モデル："+ModelFiles.label(loaded));
         state.setText("会話を始められます");
+        lines.setText(loadNotice!=null?loadNotice:"会話か音声テストを始めると、返答ごとに内訳が更新されます。");
+        loadNotice=null;
         timing.ready(ms);
     }
     @Override public void onState(String s){
         if(!s.equals("listening"))level.setText("端末内処理・合成音声");
         switch(s){
             case "listening":state.setText("お話しください   •   マイク ON");break;
+            case "inputTooLong":lines.setText("少し短く区切って、もう一度話してください。");break;
             case "sample":state.setText("音声テスト");break;
             case "recognizing":state.setText("聞き取り中");break;
             case "thinking":state.setText("考えています");break;
@@ -139,6 +246,7 @@ public final class Demo extends Activity implements VoiceAgent.Listener {
         }
     }
     @Override public void onError(String msg){
+        if(loading){loadFailed(msg);return;}
         testing=false;
         state.setText("音声を開始できません");
         lines.setText(msg);controls(false);

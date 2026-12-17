@@ -3,6 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/common.sh
+keep_both=0
+if [[ $# == 3 && "$3" == "--keep-both" ]]; then
+    keep_both=1
+    set -- "$1" "$2"
+fi
 source tools/model-set.sh
 pkg="jp.localvoice.demo.pdd$steps"
 dst="/sdcard/Android/data/$pkg/files"
@@ -18,10 +23,14 @@ usb shell mkdir -p "$dst"
 count=0
 while read -r expected file; do
     case "$file" in encoder.onnx|predict.onnx|joint.onnx|qwen.gguf|irodori.gguf|vocab.txt) ;; *) exit 1 ;; esac
-    usb push "$dir/$file" "$dst/$file.part"
-    actual=$(usb shell sha256sum "$dst/$file.part" | cut -d' ' -f1)
+    name="$file"
+    if [[ "$keep_both" == 1 && "$file" == qwen.gguf ]]; then
+        name="qwen-$llm.gguf"
+    fi
+    usb push "$dir/$file" "$dst/$name.part"
+    actual=$(usb shell sha256sum "$dst/$name.part" | cut -d' ' -f1)
     [[ "$actual" == "$expected" ]] || { echo "$file: SHA-256 mismatch" >&2; exit 1; }
-    usb shell mv "$dst/$file.part" "$dst/$file"
+    usb shell mv "$dst/$name.part" "$dst/$name"
     count=$((count+1))
 done <<< "$manifest"
 [[ "$count" == 6 ]]

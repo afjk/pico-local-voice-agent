@@ -2,7 +2,8 @@ package jp.localvoice.core;
 
 final class Engine {
     static { System.loadLibrary("pico_voice"); }
-    static native long load(byte[] modelDir);
+    static native long load(byte[] modelDir, byte[] llmPath);
+    static native int modelVariant(long ptr);
     static native int sampleRate(long ptr);
     static native void release(long ptr);
     static native byte[] hear(long ptr, short[] pcm);

@@ -3,10 +3,11 @@ set -euo pipefail
 cd "$(dirname "$0")"
 source tools/common.sh
 out=$(mktemp -d "$w/test.XXXXXX")
-javac --release 8 -Xlint:-options -encoding UTF-8 -d "$out" core/{Vad,Anticipation,Conversation,Phrase}.java tests/*.java
+javac --release 8 -Xlint:-options -encoding UTF-8 -d "$out" core/{Vad,Anticipation,Conversation,Phrase}.java demo/ModelFiles.java tests/*.java
 java -cp "$out" jp.localvoice.core.VadTest
 java -cp "$out" jp.localvoice.core.PolicyTest
 java -cp "$out" jp.localvoice.core.ConversationTest
+java -cp "$out" jp.localvoice.demo.ModelFilesTest
 
 # Verify model selection for both demos without downloading any weights.
 for pdd in 2 4; do

@@ -97,12 +97,12 @@ struct Llm {
     const llama_vocab* vocab;
     vector<llama_token> history;
     llama_token last=LLAMA_TOKEN_NULL;
-    explicit Llm(const string& dir) {
+    explicit Llm(const string& path) {
         static once_flag init;
         call_once(init,[]{llama_backend_init();});
         auto mp=llama_model_default_params();
         mp.n_gpu_layers=0;
-        model.reset(llama_model_load_from_file((dir+"/qwen.gguf").c_str(),mp));
+        model.reset(llama_model_load_from_file(path.c_str(),mp));
         if(!model) throw runtime_error("Qwen GGUF load failed");
         vocab=llama_model_get_vocab(model.get());
         auto cp=llama_context_default_params();
@@ -126,6 +126,15 @@ struct Llm {
         if(tmpl && *tmpl) return std::strstr(tmpl,"enable_thinking")==nullptr;
         // For a missing template, distinguish the two pinned GGUF architectures.
         return llama_model_n_layer(model.get())==36 && llama_model_n_embd(model.get())==2560;
+    }
+    int variant() const {
+        char architecture[32]={};
+        if(llama_model_meta_val_str(model.get(),"general.architecture",architecture,sizeof(architecture))<0
+            || std::strcmp(architecture,"qwen3")!=0) return 0;
+        const auto layers=llama_model_n_layer(model.get()), width=llama_model_n_embd(model.get());
+        if(layers==28 && width==2048) return 17;
+        if(layers==36 && width==2560 && instruct_only()) return 40;
+        return 0;
     }
     void eval(const llama_token* tokens, int count) {
         auto *b=batch.get();
@@ -176,7 +185,7 @@ struct Engine {
     irodori::Gguf model;
     irodori::Synthesizer tts;
     irodori::Voice voice;
-    explicit Engine(const string& dir) : asr(dir),llm(dir),
+    explicit Engine(const string& dir,const string& llmPath) : asr(dir),llm(llmPath),
         kernels(irodori::select_kernels(irodori::Precision::Int8)),
         model(dir+"/irodori.gguf"),tts(model,kernels),voice{} {}
     void stream(const string& text, const irodori::Synthesizer::Stream& sink) {
@@ -200,11 +209,11 @@ void error(JNIEnv* e,const exception& x){
 }
 }
 #define API(NAME) JNICALL Java_jp_localvoice_core_Engine_##NAME
-extern "C" JNIEXPORT jlong API(load)(JNIEnv* e,jclass,jbyteArray dir) {
+extern "C" JNIEXPORT jlong API(load)(JNIEnv* e,jclass,jbyteArray dir,jbyteArray modelPath) {
     try {
         static std::once_flag init;
         std::call_once(init,[]{irodori::set_threads(3);});
-        return reinterpret_cast<jlong>(new Engine(bytes(e,dir)));
+        return reinterpret_cast<jlong>(new Engine(bytes(e,dir),bytes(e,modelPath)));
     } catch(const std::exception& x){error(e,x);return 0;}
 }
 extern "C" JNIEXPORT jint API(sampleRate)(JNIEnv*,jclass,jlong p){
@@ -220,6 +229,9 @@ extern "C" JNIEXPORT jbyteArray API(hear)(JNIEnv* e,jclass,jlong p,jshortArray a
 }
 extern "C" JNIEXPORT jboolean API(instructOnly)(JNIEnv*,jclass,jlong p){
     return reinterpret_cast<Engine*>(p)->llm.instruct_only();
+}
+extern "C" JNIEXPORT jint API(modelVariant)(JNIEnv*,jclass,jlong p){
+    return reinterpret_cast<Engine*>(p)->llm.variant();
 }
 extern "C" JNIEXPORT jboolean API(prompt)(JNIEnv* e,jclass,jlong p,jbyteArray text,jboolean live) {
     try {return reinterpret_cast<Engine*>(p)->llm.prompt(bytes(e,text),live==JNI_TRUE);}

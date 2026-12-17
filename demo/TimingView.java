@@ -25,6 +25,12 @@ final class TimingView extends View {
     private boolean anticipated;
 
     TimingView(Context c){super(c);setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);describe();}
+    void reset(){
+        init=first=asr=overlap=output=phrase=llmComplete=llmWork=pcm=ttsComplete=ttsWork=-1;
+        turns=0;dominant=-1;anticipated=false;
+        java.util.Arrays.fill(spans,-1);
+        describe();invalidate();
+    }
     void ready(long ms){init=ms;describe();invalidate();}
     void completed(VoiceAgent.Result r){
         turns++;first=r.firstAudioMs;

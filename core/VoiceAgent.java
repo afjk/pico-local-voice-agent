@@ -82,6 +82,7 @@ public final class VoiceAgent implements AutoCloseable {
     private AudioRecord recorder;
     private long ptr;
     private int rate;
+    private volatile int loadedModel;
     private boolean instructOnly;
     private Conversation history;
 
@@ -100,18 +101,25 @@ public final class VoiceAgent implements AutoCloseable {
         Throwable cause=e.getCause()!=null?e.getCause():e;
         post(id,()->listener.onError(cause.toString()));
     }
-    public void initialize(File dir){
+    public void initialize(File dir){initialize(dir,"qwen.gguf");}
+
+    /** Choose an installed GGUF in the same app-local directory as ASR and TTS. */
+    public void initialize(File dir,String llmFile){
+        if(!"qwen.gguf".equals(llmFile) && !"qwen-1.7b.gguf".equals(llmFile) && !"qwen-4b.gguf".equals(llmFile))
+            throw new IllegalArgumentException("Unknown local model filename");
         if(closed || loading || ready) throw new IllegalStateException("Already initialized or closed");
         loading=true;
         work.execute(()->{
             try{
                 long t=clock();
-                ptr=Engine.load(dir.getAbsolutePath().getBytes(UTF_8));
+                ptr=Engine.load(dir.getAbsolutePath().getBytes(UTF_8),
+                    new File(dir,llmFile).getAbsolutePath().getBytes(UTF_8));
                 rate=Engine.sampleRate(ptr);
                 if(rate!=24000 && rate!=48000)throw new IOException("Unsupported irodori sample rate");
                 // Only prefill the constant instruction. No sample or reply is cached.
                 instructOnly=Engine.instructOnly(ptr);
                 prefill(opening,"",false);
+                loadedModel=Engine.modelVariant(ptr);
                 long elapsed=ms(clock()-t);
                 ready=true;
                 main.post(()->{if(!closed) listener.onReady(elapsed);});
@@ -121,6 +129,9 @@ public final class VoiceAgent implements AutoCloseable {
             }
         });
     }
+    /** Identifies the loaded GGUF after onReady: 17, 40, or 0 for other/unknown. */
+    public int loadedModel(){return ready&&!closed?loadedModel:0;}
+
     /** Continuous VAD until stop(). Host must already have RECORD_AUDIO permission. */
     public void start(){begin(null);}
     /** One reproducible turn, replays a 16 kHz mono utterance in real time through VAD. */
@@ -186,8 +197,14 @@ public final class VoiceAgent implements AutoCloseable {
             }
         }
     }
-    @Override public void close(){
-        if(closed)return;
+    @Override public void close(){close(null);}
+
+    /** On completion, the native engine and its workers are released. Callback runs on main. */
+    public void close(Runnable released){
+        if(closed){
+            if(released!=null)throw new IllegalStateException("Already closed");
+            return;
+        }
         closed=true;
         stop();
         // Drain abandoned hypotheses and the playback worker before freeing JNI state.
@@ -200,6 +217,7 @@ public final class VoiceAgent implements AutoCloseable {
                 }
             }
             if(ptr!=0){Engine.release(ptr);ptr=0;}
+            if(released!=null)main.post(released);
         });
         work.shutdown();
     }

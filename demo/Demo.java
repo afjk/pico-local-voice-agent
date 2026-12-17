@@ -67,7 +67,7 @@ public final class Demo extends Activity implements VoiceAgent.Listener {
         stop=action(controls,"停止",v->halt());
         controls(false);
         setContentView(root);
-        agent=new VoiceAgent(this,"あなたは星空の案内人。好きな色は青。月面には呼吸できる空気がありません。知らない地名には「わかりません」と答えて。");
+        agent=new VoiceAgent(this,"あなたは隣で一緒に星を眺める案内人。日が沈んで最初の星が見える頃の、深い青が好き。友だちに話すような、穏やかな口調で。");
         agent.initialize(getExternalFilesDir(null));
     }
     private void controls(boolean busy){
@@ -122,6 +122,7 @@ public final class Demo extends Activity implements VoiceAgent.Listener {
         if(!s.equals("listening"))level.setText("端末内処理・合成音声");
         switch(s){
             case "listening":state.setText("お話しください   •   マイク ON");break;
+            case "inputTooLong":lines.setText("少し短く区切って、もう一度話してください。");break;
             case "sample":state.setText("音声テスト");break;
             case "recognizing":state.setText("聞き取り中");break;
             case "thinking":state.setText("考えています");break;

@@ -22,10 +22,12 @@ https://github.com/microsoft/onnxruntime/tree/v1.23.2
 The build includes the upstream ThirdPartyNotices.txt as ORT-ThirdPartyNotices.txt.
 
 Language model
-Qwen / Alibaba Cloud, Qwen3-1.7B and Unsloth Q4_K_M GGUF, Apache-2.0
-(Qwen-Apache-2.0.txt). Weights unchanged.
+Qwen / Alibaba Cloud, Qwen3-1.7B and optional Qwen3-4B-Instruct-2507,
+Unsloth Q4_K_M GGUF, Apache-2.0 (Qwen-Apache-2.0.txt). Weights unchanged.
 https://huggingface.co/Qwen/Qwen3-1.7B
 https://huggingface.co/unsloth/Qwen3-1.7B-GGUF
+https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507
+https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF
 llama.cpp / ggml, MIT (llama.cpp-MIT.txt). Upstream JSON library notice
 in jsonhpp-MIT.txt. Only the native project in llama-cpp-python 0.3.38 is built.
 https://github.com/ggml-org/llama.cpp

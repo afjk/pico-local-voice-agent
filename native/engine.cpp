@@ -2,6 +2,7 @@
 #include <jni.h>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -90,7 +91,9 @@ struct Llm {
     unique_ptr<llama_model,decltype(&llama_model_free)> model{nullptr,llama_model_free};
     unique_ptr<llama_context,decltype(&llama_free)> ctx{nullptr,llama_free};
     unique_ptr<llama_batch_ext,decltype(&llama_batch_ext_free)> batch{nullptr,llama_batch_ext_free};
-    unique_ptr<llama_sampler,decltype(&llama_sampler_free)> sampler{nullptr,llama_sampler_free};
+    using Sampler = unique_ptr<llama_sampler,decltype(&llama_sampler_free)>;
+    Sampler greedy{nullptr,llama_sampler_free}, chat{nullptr,llama_sampler_free};
+    bool conversational=false;
     const llama_vocab* vocab;
     vector<llama_token> history;
     llama_token last=LLAMA_TOKEN_NULL;
@@ -107,8 +110,22 @@ struct Llm {
         ctx.reset(llama_init_from_model(model.get(),cp));
         if(!ctx) throw runtime_error("Qwen context allocation failed");
         batch.reset(llama_batch_ext_init(ctx.get()));
-        sampler.reset(llama_sampler_init_greedy());
-        if(!batch || !sampler) throw runtime_error("Qwen batch allocation failed");
+        greedy.reset(llama_sampler_init_greedy());
+        chat.reset(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+        if(!batch || !greedy || !chat) throw runtime_error("Qwen batch or sampler allocation failed");
+        // Both pinned Qwen models use the non-thinking sampling settings.
+        // The chain owns its stages. Only the live path advances its RNG.
+        llama_sampler_chain_add(chat.get(),llama_sampler_init_top_k(20));
+        llama_sampler_chain_add(chat.get(),llama_sampler_init_temp(0.7f));
+        llama_sampler_chain_add(chat.get(),llama_sampler_init_top_p(0.8f,1));
+        llama_sampler_chain_add(chat.get(),llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    }
+    bool instruct_only() const {
+        // The 1.7B template has a thinking switch. Instruct-2507 has none.
+        const char* tmpl=llama_model_chat_template(model.get(),nullptr);
+        if(tmpl && *tmpl) return std::strstr(tmpl,"enable_thinking")==nullptr;
+        // For a missing template, distinguish the two pinned GGUF architectures.
+        return llama_model_n_layer(model.get())==36 && llama_model_n_embd(model.get())==2560;
     }
     void eval(const llama_token* tokens, int count) {
         auto *b=batch.get();
@@ -123,10 +140,13 @@ struct Llm {
             throw runtime_error("Qwen decode failed");
         history.insert(history.end(),tokens,tokens+count);
     }
-    void prompt(const string& s) {
+    bool prompt(const string& s,bool live) {
         vector<llama_token> t(440);
         int n=llama_tokenize(vocab,s.data(),s.size(),t.data(),t.size(),true,true);
-        if(n<1) throw runtime_error("Prompt too long");
+        // A negative required size is recoverable. Let Java remove a complete
+        // exchange and retry before touching any speculative or cached state.
+        if(n<0 && n!=INT32_MIN) return false;
+        if(n<=0) throw runtime_error("Qwen tokenization failed");
         int reuse=0;
         while(reuse<n-1 && reuse<(int)history.size() && t[reuse]==history[reuse]) ++reuse;
         if(!llama_memory_seq_rm(llama_get_memory(ctx.get()),0,reuse,-1)){
@@ -135,10 +155,12 @@ struct Llm {
         history.resize(reuse);
         eval(t.data()+reuse,n-reuse);
         last=LLAMA_TOKEN_NULL;
+        conversational=live;
+        return true;
     }
     string next() {
         if(last!=LLAMA_TOKEN_NULL) eval(&last,1);
-        last=llama_sampler_sample(sampler.get(),ctx.get(),-1);
+        last=llama_sampler_sample(conversational?chat.get():greedy.get(),ctx.get(),-1);
         if(llama_vocab_is_eog(vocab,last)) return "";
         char buf[512];
         int n=llama_token_to_piece(vocab,last,buf,sizeof(buf),0,false);
@@ -196,9 +218,12 @@ extern "C" JNIEXPORT jbyteArray API(hear)(JNIEnv* e,jclass,jlong p,jshortArray a
         return utf(e,reinterpret_cast<Engine*>(p)->asr.hear(x));
     } catch(const std::exception& x){error(e,x);return nullptr;}
 }
-extern "C" JNIEXPORT void API(prompt)(JNIEnv* e,jclass,jlong p,jbyteArray text) {
-    try {reinterpret_cast<Engine*>(p)->llm.prompt(bytes(e,text));}
-    catch(const std::exception& x){error(e,x);}
+extern "C" JNIEXPORT jboolean API(instructOnly)(JNIEnv*,jclass,jlong p){
+    return reinterpret_cast<Engine*>(p)->llm.instruct_only();
+}
+extern "C" JNIEXPORT jboolean API(prompt)(JNIEnv* e,jclass,jlong p,jbyteArray text,jboolean live) {
+    try {return reinterpret_cast<Engine*>(p)->llm.prompt(bytes(e,text),live==JNI_TRUE);}
+    catch(const std::exception& x){error(e,x);return JNI_FALSE;}
 }
 extern "C" JNIEXPORT jbyteArray API(next)(JNIEnv* e,jclass,jlong p){
     try {return utf(e,reinterpret_cast<Engine*>(p)->llm.next());}

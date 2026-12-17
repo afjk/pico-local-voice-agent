@@ -3,13 +3,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/common.sh
-steps="${1:-2}"
-case "$steps" in 2|4) ;; *) echo "Usage: tools/stage.sh [2|4]" >&2; exit 2 ;; esac
+source tools/model-set.sh
 pkg="jp.localvoice.demo.pdd$steps"
-dir="$w/pdd$steps"
 dst="/sdcard/Android/data/$pkg/files"
-manifest="$here/models$steps.sha256"
-(cd "$dir" && shasum -a 256 -c "$manifest")
+(cd "$dir" && shasum -a 256 -c - <<< "$manifest")
 usb() { adb -d "$@" </dev/null; }
 usb shell pm path "$pkg" | grep '^package:' >/dev/null || {
     echo "Install $pkg first on a single USB device." >&2; exit 1;
@@ -26,6 +23,6 @@ while read -r expected file; do
     [[ "$actual" == "$expected" ]] || { echo "$file: SHA-256 mismatch" >&2; exit 1; }
     usb shell mv "$dst/$file.part" "$dst/$file"
     count=$((count+1))
-done < "$manifest"
+done <<< "$manifest"
 [[ "$count" == 6 ]]
-echo "$pkg: all six model files verified"
+echo "$pkg (Qwen $llm): all six model files verified"

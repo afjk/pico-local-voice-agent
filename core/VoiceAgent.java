@@ -68,7 +68,8 @@ public final class VoiceAgent implements AutoCloseable {
         long endpoint,playReady,textDone,firstLlmNs,llmNs,ttsDone,ttsNs,queuedNs;
         boolean anticipated;
     }
-    private final String system;
+    private static final int MAX_TOKENS=64; // 440 prompt + 64 reply fit the native 512-token context.
+    private final Conversation opening;
     private final ExecutorService work=Executors.newSingleThreadExecutor();
     private final ExecutorService prefix=Executors.newSingleThreadExecutor();
     private final ExecutorService audio=Executors.newSingleThreadExecutor();
@@ -81,14 +82,13 @@ public final class VoiceAgent implements AutoCloseable {
     private AudioRecord recorder;
     private long ptr;
     private int rate;
-    private String history="";
+    private boolean instructOnly;
+    private Conversation history;
 
     public VoiceAgent(Listener l){this(l,"あなたは星空の案内人。");}
     public VoiceAgent(Listener l,String role){
-        if(role==null || role.length()>128) throw new IllegalArgumentException("role: 128 characters max");
         listener=l;
-        system="<|im_start|>system\n"+role.replace("<|","")
-             +"自然な日本語で、短く一文で答えて。知らない地名は推測せず、聞き返して。<|im_end|>\n";
+        opening=new Conversation(role);
     }
     private static long clock(){return System.nanoTime();}
     private static long ms(long n){return Math.round(n/1e6);}
@@ -110,7 +110,8 @@ public final class VoiceAgent implements AutoCloseable {
                 rate=Engine.sampleRate(ptr);
                 if(rate!=24000 && rate!=48000)throw new IOException("Unsupported irodori sample rate");
                 // Only prefill the constant instruction. No sample or reply is cached.
-                Engine.prompt(ptr,(system+"<|im_start|>user\n").getBytes(UTF_8));
+                instructOnly=Engine.instructOnly(ptr);
+                prefill(opening,"",false);
                 long elapsed=ms(clock()-t);
                 ready=true;
                 main.post(()->{if(!closed) listener.onReady(elapsed);});
@@ -132,13 +133,13 @@ public final class VoiceAgent implements AutoCloseable {
         stop();
         final int id=epoch.get();
         work.execute(()->{
-            history="";
+            history=opening;
             try{
                 do {
                     check(id);
                     status(id,sample==null?"listening":"sample");
-                    final String context=system+history;
-                    Anticipation early=new Anticipation(prefix,(pcm,ticket)->prepare(id,context,pcm,ticket));
+                    final Conversation context=history;
+                    Anticipation early=new Anticipation(prefix,(pcm,ticket)->prepare(id,context,pcm,ticket,sample==null));
                     Stats s=new Stats();
                     Anticipation.Draft draft;
                     try{
@@ -155,17 +156,22 @@ public final class VoiceAgent implements AutoCloseable {
                         if(sample!=null)throw new IOException("No transcript");
                         continue;
                     }
+                    if(draft.context==null){
+                        if(sample!=null)throw new IOException("Utterance exceeds Qwen prompt budget");
+                        status(id,"inputTooLong");
+                        continue;
+                    }
                     s.asrStart=draft.start; s.recognized=draft.recognized;s.prefetched=draft.prefetched;
                     s.llmNs=draft.prefetched-draft.promptStart;
                     status(id,"thinking");
-                    String answer=reply(id,draft.user,s,sample==null);
+                    String answer=reply(id,draft,s,sample==null);
                     check(id);
                     Result r=new Result(input,answer,s);
                     post(id,()->listener.onResult(r));
                     if(sample==null)Thread.sleep(160);
                 }while(sample==null && active(id));
             }catch(CancellationException ignored){}catch(Throwable e){fail(id,e);}
-            finally{releaseMic();history="";}
+            finally{releaseMic();history=opening;}
         });
     }
     public void stop(){
@@ -240,7 +246,11 @@ public final class VoiceAgent implements AutoCloseable {
             }
         }finally{releaseMic();}
     }
-    private Anticipation.Draft prepare(int id,String context,short[] pcm,Anticipation.Ticket ticket){
+    private Conversation prefill(Conversation context,String input,boolean conversational){
+        return context.prefill(input,instructOnly,text->Engine.prompt(ptr,text.getBytes(UTF_8),conversational));
+    }
+    private Anticipation.Draft prepare(int id,Conversation context,short[] pcm,Anticipation.Ticket ticket,
+                                       boolean conversational){
         check(id);
         Anticipation.Draft d=new Anticipation.Draft();
         if(!ticket.valid)throw new CancellationException();
@@ -250,25 +260,26 @@ public final class VoiceAgent implements AutoCloseable {
         if(d.input.isEmpty())return d;
         check(id);
         if(!ticket.valid)throw new CancellationException();
-        d.user="<|im_start|>user\n"+d.input.replace("<|","")+"<|im_end|>\n<|im_start|>assistant\n";
         d.promptStart=clock();
-        Engine.prompt(ptr,(context+d.user+"<think>\n\n</think>\n\n").getBytes(UTF_8));
+        d.context=prefill(context,d.input,conversational);
         d.prefetched=clock();
         return d;
     }
 
-    private String reply(int id,String user,Stats s,boolean conversational)throws Exception{
+    private String reply(int id,Anticipation.Draft draft,Stats s,boolean conversational)throws Exception{
         ByteArrayOutputStream buf=new ByteArrayOutputStream();
-        String text="";
+        int consumed=0;
+        boolean ended=false;
+        StringBuilder spoken=new StringBuilder();
         Phrase split=new Phrase();
         try(Player player=new Player(id,s)){
-            outer:for(int i=0;i<48;i++){
+            outer:for(int i=0;i<MAX_TOKENS;i++){
                 check(id);
                 long before=clock();
                 byte[] part=Engine.next(ptr);
                 s.textDone=clock();
                 s.llmNs+=s.textDone-before;
-                if(part.length==0)break;
+                if(part.length==0){ended=true;break;}
                 s.finalToken=s.textDone;
                 if(s.count>0)s.decodeNs+=s.finalToken-before;
                 if(s.count++==0)s.token=s.finalToken;
@@ -276,31 +287,24 @@ public final class VoiceAgent implements AutoCloseable {
                 String next=new String(buf.toByteArray(),UTF_8);
                 if(next.endsWith("\uFFFD"))continue;
                 next=next.replaceAll("[*#<>\\[\\]{}｛｝]","").replace('\n','。');
-                for(int j=text.length();j<next.length();j++){
-                    String phrase=split.take(next.charAt(j));
-                    if(phrase!=null)player.enqueue(phrase);
-                    if(split.done()){
-                        text=next.substring(0,j+1);
-                        break outer;
-                    }
+                for(;consumed<next.length();consumed++){
+                    String phrase=split.take(next.charAt(consumed));
+                    if(phrase!=null){player.enqueue(phrase);spoken.append(phrase);}
+                    if(split.done())break outer;
                 }
-                text=next;
             }
-            String tail=split.flush();
-            if(tail!=null)player.enqueue(tail);
+            String tail=split.finish(ended);
+            if(tail!=null){player.enqueue(tail);spoken.append(tail);}
             if(s.parts==0)throw new IOException("Empty reply");
-            history=user+text+"<|im_end|>\n";
-            if(conversational && active(id)){
-                // The same one-turn context as before, prepared while its tail plays.
-                // The next utterance reuses the longest exact common token prefix.
-                final String next=system+history+"<|im_start|>user\n";
-                prefix.submit(()->{
-                    if(active(id)) Engine.prompt(ptr,next.getBytes(UTF_8));
-                });
-            }
+            String answer=spoken.toString();
+            // Prime the next turn during playback, but only commit it after success.
+            final Conversation next=draft.context.append(draft.input,answer);
+            if(conversational && active(id))
+                prefix.submit(()->{if(active(id))prefill(next,"",true);});
             player.finish();
+            if(conversational)history=next;
+            return answer;
         }
-        return text;
     }
 
     // One serial inference lane: Qwen and irodori share the three available cores.
